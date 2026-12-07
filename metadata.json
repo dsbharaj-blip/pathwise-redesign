@@ -1,0 +1,8 @@
+{
+  "name": "Pathwise — Portfolio Projection Lab",
+  "description": "Explore hypothetical portfolio outcomes with transparent, user-controlled assumptions. Educational tool, not financial advice.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
