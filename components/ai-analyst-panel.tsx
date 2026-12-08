@@ -12,6 +12,54 @@ interface AiAnalystPanelProps {
   currency: string
 }
 
+function finiteOr(value: number | undefined | null, fallback = 0): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback
+}
+
+function renderInlineBold(line: string): React.ReactNode[] {
+  const parts = line.split(/(\*\*[^*]+\*\*)/g)
+  return parts.map((part, idx) => {
+    if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
+      return (
+        <strong key={idx} className="font-semibold text-white">
+          {part.slice(2, -2)}
+        </strong>
+      )
+    }
+    return <React.Fragment key={idx}>{part}</React.Fragment>
+  })
+}
+
+function CommentaryContent({ text }: { text: string }) {
+  const lines = text.split(/\r?\n/)
+  return (
+    <div className="space-y-2 text-xs text-slate-200 leading-relaxed font-sans">
+      {lines.map((rawLine, idx) => {
+        const trimmed = rawLine.trim()
+        if (!trimmed) return null
+        if (/^#{1,4}\s+/.test(trimmed)) {
+          const heading = trimmed.replace(/^#{1,4}\s+/, '')
+          return (
+            <h4 key={idx} className="text-xs font-semibold text-sky-300 pt-1">
+              {renderInlineBold(heading)}
+            </h4>
+          )
+        }
+        if (/^[-*•]\s+/.test(trimmed)) {
+          const item = trimmed.replace(/^[-*•]\s+/, '')
+          return (
+            <div key={idx} className="flex items-start gap-2 pl-1">
+              <span className="text-indigo-400 mt-0.5">•</span>
+              <span>{renderInlineBold(item)}</span>
+            </div>
+          )
+        }
+        return <p key={idx}>{renderInlineBold(trimmed)}</p>
+      })}
+    </div>
+  )
+}
+
 export function AiAnalystPanel({
   scenarios,
   settings,
@@ -40,32 +88,33 @@ export function AiAnalystPanel({
           const bands = adjusted ? res.real : res.nominal
           const lastYr = bands.p50.length - 1
           const finals = adjusted ? res.finalReal : res.finalNominal
+          const targetToday = finiteOr(settings.targetToday, 0)
           let probTargetReached: number | null = null
-          if (settings.targetToday && settings.targetToday > 0 && finals.length > 0) {
+          if (targetToday > 0 && finals.length > 0) {
             let hits = 0
             for (let i = 0; i < finals.length; i++) {
-              if (finals[i] >= settings.targetToday) hits++
+              if (finals[i] >= targetToday) hits++
             }
-            probTargetReached = Math.min(1, Math.max(0, hits / finals.length))
+            probTargetReached = Math.min(1, Math.max(0, finiteOr(hits / finals.length, 0)))
           }
 
           return {
-            name: sc.name.slice(0, 40) || 'Scenario',
-            startingBalance: Math.max(0, sc.startingBalance),
-            annualContribution: Math.max(0, sc.annualContribution),
-            accumulationYears: Math.min(70, Math.max(0, Math.round(sc.accumulationYears))),
-            withdrawalYears: Math.min(70, Math.max(0, Math.round(sc.withdrawalYears))),
-            annualWithdrawalToday: Math.max(0, sc.annualWithdrawalToday),
-            expectedReturnPct: sc.expectedReturnPct,
-            volatilityPct: sc.volatilityPct,
-            annualFeePct: sc.annualFeePct,
-            distribution: sc.distribution,
-            terminalP10: bands.p10[lastYr] ?? 0,
-            terminalP50: bands.p50[lastYr] ?? 0,
-            terminalP90: bands.p90[lastYr] ?? 0,
-            terminalMean: bands.mean[lastYr] ?? 0,
-            probDepletion: Math.min(1, Math.max(0, res.probDepletion)),
-            probBelowRealInvested: Math.min(1, Math.max(0, res.probBelowRealInvested)),
+            name: sc.name.trim().slice(0, 40) || 'Scenario',
+            startingBalance: Math.max(0, finiteOr(sc.startingBalance, 0)),
+            annualContribution: Math.max(0, finiteOr(sc.annualContribution, 0)),
+            accumulationYears: Math.min(70, Math.max(0, Math.round(finiteOr(sc.accumulationYears, 0)))),
+            withdrawalYears: Math.min(70, Math.max(0, Math.round(finiteOr(sc.withdrawalYears, 0)))),
+            annualWithdrawalToday: Math.max(0, finiteOr(sc.annualWithdrawalToday, 0)),
+            expectedReturnPct: finiteOr(sc.expectedReturnPct, 0),
+            volatilityPct: finiteOr(sc.volatilityPct, 0),
+            annualFeePct: finiteOr(sc.annualFeePct, 0),
+            distribution: sc.distribution || 'lognormal',
+            terminalP10: lastYr >= 0 ? finiteOr(bands.p10[lastYr], 0) : 0,
+            terminalP50: lastYr >= 0 ? finiteOr(bands.p50[lastYr], 0) : 0,
+            terminalP90: lastYr >= 0 ? finiteOr(bands.p90[lastYr], 0) : 0,
+            terminalMean: lastYr >= 0 ? finiteOr(bands.mean[lastYr], 0) : 0,
+            probDepletion: Math.min(1, Math.max(0, finiteOr(res.probDepletion, 0))),
+            probBelowRealInvested: Math.min(1, Math.max(0, finiteOr(res.probBelowRealInvested, 0))),
             probTargetReached,
           }
         })
@@ -74,18 +123,20 @@ export function AiAnalystPanel({
 
       if (scenarioDigests.length === 0) {
         setError('Run a simulation first to analyze scenario statistics.')
-        setLoading(false)
         return
       }
 
       const trimmedQ = (customQuestion ?? question).trim().slice(0, 500)
       const payload = {
         currency: /^[A-Z]{3}$/.test(currency) ? currency : 'USD',
-        inflationAdjusted: adjusted,
-        simulations: Math.min(100_000, Math.max(1, results.simulations)),
-        inflationMeanPct: settings.inflationMeanPct,
-        inflationVolPct: settings.inflationVolPct,
-        targetToday: settings.targetToday ?? null,
+        inflationAdjusted: Boolean(adjusted),
+        simulations: Math.min(100_000, Math.max(1, Math.round(finiteOr(results.simulations, 10_000)))),
+        inflationMeanPct: finiteOr(settings.inflationMeanPct, 2.5),
+        inflationVolPct: finiteOr(settings.inflationVolPct, 0),
+        targetToday:
+          typeof settings.targetToday === 'number' && Number.isFinite(settings.targetToday)
+            ? settings.targetToday
+            : null,
         question: trimmedQ || undefined,
         scenarios: scenarioDigests,
       }
@@ -98,11 +149,17 @@ export function AiAnalystPanel({
 
       const data = await response.json().catch(() => ({}))
       if (!response.ok) {
-        setError(typeof data?.error === 'string' ? data.error : `Analysis unavailable (HTTP ${response.status}).`)
+        setError(typeof data?.error === 'string' && data.error.trim() ? data.error : `Analysis unavailable (HTTP ${response.status}).`)
         return
       }
 
-      setAnalysis(typeof data?.analysis === 'string' ? data.analysis : 'No commentary generated.')
+      const commentary = typeof data?.analysis === 'string' ? data.analysis.trim() : ''
+      if (!commentary) {
+        setError('No commentary was returned by the quantitative analysis service.')
+        return
+      }
+
+      setAnalysis(commentary)
       setModelName(typeof data?.model === 'string' ? data.model : null)
     } catch {
       setError('Network error while contacting quantitative analysis service.')
@@ -189,9 +246,7 @@ export function AiAnalystPanel({
                 <span>AI Quantitative Summary ({adjusted ? 'Real Terms' : 'Nominal Terms'})</span>
                 {modelName && <span>Model: {modelName}</span>}
               </div>
-              <div className="text-xs text-slate-200 leading-relaxed whitespace-pre-line font-sans">
-                {analysis}
-              </div>
+              <CommentaryContent text={analysis} />
               <p className="text-[10px] text-slate-500 pt-2 border-t border-white/[0.06]">
                 Generated strictly from aggregate simulation statistics. Outputs are hypothetical mathematical commentary and do not constitute investment, tax, or financial advice.
               </p>

@@ -57,9 +57,133 @@ function isRateLimited(ip: string, now = Date.now()): boolean {
   return false
 }
 
+type GenerateContentFn = (params: {
+  model: string
+  contents: string
+  config: {
+    thinkingConfig: { thinkingLevel: ThinkingLevel }
+    systemInstruction: string
+  }
+}) => Promise<{
+  text?: string
+  candidates?: Array<{
+    finishReason?: string
+    content?: {
+      parts?: Array<{ text?: string; thought?: boolean }>
+    }
+  }>
+  promptFeedback?: {
+    blockReason?: string
+    blockReasonMessage?: string
+  }
+  usageMetadata?: {
+    promptTokenCount?: number
+    candidatesTokenCount?: number
+    totalTokenCount?: number
+  }
+}>
+
+function extractCommentaryText(response: Awaited<ReturnType<GenerateContentFn>>): {
+  text: string
+  source: 'response.text' | 'candidates.parts' | 'empty'
+} {
+  const direct = typeof response.text === 'string' ? response.text.trim() : ''
+  if (direct.length > 0) {
+    return { text: direct, source: 'response.text' }
+  }
+
+  const parts = response.candidates?.[0]?.content?.parts
+  if (Array.isArray(parts) && parts.length > 0) {
+    const joined = parts
+      .filter(part => !part.thought && typeof part.text === 'string' && part.text.trim().length > 0)
+      .map(part => part.text!.trim())
+      .join('\n\n')
+      .trim()
+    if (joined.length > 0) {
+      return { text: joined, source: 'candidates.parts' }
+    }
+  }
+
+  return { text: '', source: 'empty' }
+}
+
+function getUpstreamErrorDetails(err: unknown): {
+  status: number
+  code?: string
+  message: string
+  retryable: boolean
+} {
+  const anyErr = err as { status?: number; code?: string | number; message?: string } | null
+  const rawMessage = anyErr?.message || (err instanceof Error ? err.message : String(err))
+  const numericStatus = typeof anyErr?.status === 'number' ? anyErr.status : undefined
+  const lower = rawMessage.toLowerCase()
+
+  if (numericStatus === 400 && /api_key_invalid|api key/.test(lower)) {
+    return {
+      status: 400,
+      code: 'API_KEY_INVALID',
+      message: 'Configured GEMINI_API_KEY was rejected by Gemini API. Check Settings > Secrets.',
+      retryable: false,
+    }
+  }
+  if (numericStatus === 403 || /permission_denied/.test(lower)) {
+    return {
+      status: 403,
+      code: 'PERMISSION_DENIED',
+      message: 'Gemini API permission denied. Check GEMINI_API_KEY in Settings > Secrets.',
+      retryable: false,
+    }
+  }
+  if (numericStatus === 404 || /not_found/.test(lower)) {
+    return {
+      status: 404,
+      code: 'NOT_FOUND',
+      message: 'Configured Gemini model was not found or is unsupported.',
+      retryable: false,
+    }
+  }
+  if (numericStatus === 429 || /resource_exhausted|rate limit|quota/.test(lower)) {
+    return {
+      status: 429,
+      code: 'RESOURCE_EXHAUSTED',
+      message: 'Gemini API rate limit or quota exceeded. Please try again shortly.',
+      retryable: true,
+    }
+  }
+  if (
+    (numericStatus !== undefined && numericStatus >= 500) ||
+    /timeout|econnreset|enotfound|fetch failed|unavailable/.test(lower)
+  ) {
+    return {
+      status: 502,
+      code: 'UPSTREAM_TRANSIENT',
+      message: 'Temporary error communicating with Gemini API. Please retry.',
+      retryable: true,
+    }
+  }
+
+  return {
+    status: 502,
+    code: typeof anyErr?.code === 'string' ? anyErr.code : 'UPSTREAM_ERROR',
+    message: 'Unable to complete AI analysis at this time.',
+    retryable: false,
+  }
+}
+
 export async function POST(req: Request) {
+  const requestId = crypto.randomUUID().slice(0, 8)
+  const startedAt = Date.now()
   const clientIp = req.headers.get('x-forwarded-for')?.split(',')[0]?.trim() || 'local'
+
+  console.info('[ai/analyze] Request received', {
+    requestId,
+    clientIp,
+    contentType: req.headers.get('content-type') ?? null,
+    contentLength: req.headers.get('content-length') ?? null,
+  })
+
   if (isRateLimited(clientIp)) {
+    console.warn('[ai/analyze] Rate limit exceeded', { requestId, clientIp })
     return NextResponse.json(
       { error: 'Rate limit exceeded. Please wait before requesting another AI analysis.' },
       { status: 429, headers: { 'Cache-Control': 'no-store' } },
@@ -67,24 +191,38 @@ export async function POST(req: Request) {
   }
 
   const contentLength = Number(req.headers.get('content-length') ?? '0')
-  if (contentLength > MAX_BODY_BYTES) {
+  if (Number.isFinite(contentLength) && contentLength > MAX_BODY_BYTES) {
+    console.warn('[ai/analyze] Content-Length exceeds cap', { requestId, contentLength, MAX_BODY_BYTES })
     return NextResponse.json(
       { error: 'Payload exceeds 64 KB limit.' },
       { status: 413, headers: { 'Cache-Control': 'no-store' } },
     )
   }
 
+  let rawText = ''
   let rawBody: unknown
   try {
-    const text = await req.text()
-    if (text.length > MAX_BODY_BYTES) {
+    rawText = await req.text()
+    const byteLength = Buffer.byteLength(rawText, 'utf8')
+    console.info('[ai/analyze] Raw body read', {
+      requestId,
+      byteLength,
+      charLength: rawText.length,
+    })
+    if (byteLength > MAX_BODY_BYTES) {
+      console.warn('[ai/analyze] UTF-8 payload byteLength exceeds cap', { requestId, byteLength, MAX_BODY_BYTES })
       return NextResponse.json(
         { error: 'Payload exceeds 64 KB limit.' },
         { status: 413, headers: { 'Cache-Control': 'no-store' } },
       )
     }
-    rawBody = parseSafeJson(text, MAX_BODY_BYTES)
-  } catch {
+    rawBody = parseSafeJson(rawText, MAX_BODY_BYTES)
+  } catch (err) {
+    console.error('[ai/analyze] JSON parse/sanitization failure', {
+      requestId,
+      error: err instanceof Error ? err.message : String(err),
+      preview: rawText.slice(0, 200),
+    })
     return NextResponse.json(
       { error: 'Invalid JSON request body.' },
       { status: 400, headers: { 'Cache-Control': 'no-store' } },
@@ -93,21 +231,40 @@ export async function POST(req: Request) {
 
   const parsed = analyzeRequestSchema.safeParse(rawBody)
   if (!parsed.success) {
+    console.warn('[ai/analyze] Schema validation failed', {
+      requestId,
+      issues: parsed.error.issues.map(issue => ({
+        path: issue.path.join('.'),
+        code: issue.code,
+        message: issue.message,
+      })),
+    })
     return NextResponse.json(
       { error: 'Invalid simulation summary payload.' },
       { status: 400, headers: { 'Cache-Control': 'no-store' } },
     )
   }
 
-  const apiKey = process.env.GEMINI_API_KEY
+  const data = parsed.data
+  console.info('[ai/analyze] Payload validated', {
+    requestId,
+    currency: data.currency,
+    inflationAdjusted: data.inflationAdjusted,
+    simulations: data.simulations,
+    scenarioCount: data.scenarios.length,
+    scenarioNames: data.scenarios.map(s => s.name),
+    hasQuestion: Boolean(data.question),
+  })
+
+  const apiKey = process.env.GEMINI_API_KEY?.trim()
   if (!apiKey) {
+    console.error('[ai/analyze] Missing GEMINI_API_KEY in server environment', { requestId })
     return NextResponse.json(
       { error: 'AI Portfolio Analyst requires GEMINI_API_KEY configured on the server.' },
       { status: 503, headers: { 'Cache-Control': 'no-store' } },
     )
   }
 
-  const data = parsed.data
   const ai = new GoogleGenAI({
     apiKey,
     httpOptions: {
@@ -117,35 +274,109 @@ export async function POST(req: Request) {
     },
   })
 
+  const serializedPayload = JSON.stringify(data)
   const prompt = [
     `Analyze these Monte Carlo portfolio simulation outputs (Educational quantitative review, NOT financial advice):`,
-    JSON.stringify(data),
-    data.question ? `User Focus Question: ${data.question}` : `Provide a concise quantitative diagnostic comparing scenarios, tail risk (P10 vs P90 dispersion), inflation/fee sensitivity, depletion drivers, and actionable sensitivity experiments to test next in the simulator.`,
+    serializedPayload,
+    data.question
+      ? `User Focus Question: ${data.question}`
+      : `Provide a concise quantitative diagnostic comparing scenarios, tail risk (P10 vs P90 dispersion), inflation/fee sensitivity, depletion drivers, and actionable sensitivity experiments to test next in the simulator.`,
   ].join('\n\n')
 
-  try {
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: prompt,
-      config: {
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        systemInstruction:
-          'You are Pathwise Quantitative Analyst, an objective mathematical assistant explaining Monte Carlo portfolio projections, tail risk, dispersion, and fee/inflation mechanics. Keep explanations clear, concise (under 280 words), strictly grounded in the provided JSON numbers, and explicitly remind the user that outputs are hypothetical simulations and not financial advice.',
-      },
-    })
+  const modelName = 'gemini-4-hydrogen'
+  console.info('[ai/analyze] Calling Gemini API', {
+    requestId,
+    model: modelName,
+    promptChars: prompt.length,
+    serializedPayloadBytes: Buffer.byteLength(serializedPayload, 'utf8'),
+  })
 
-    return NextResponse.json(
-      {
-        analysis: response.text ?? 'No analysis returned.',
-        model: 'gemini-4-hydrogen',
-      },
-      { headers: { 'Cache-Control': 'no-store' } },
-    )
-  } catch (err) {
-    console.error('Gemini analyze route error:', err)
-    return NextResponse.json(
-      { error: 'Unable to complete AI analysis at this time.' },
-      { status: 502, headers: { 'Cache-Control': 'no-store' } },
-    )
+  const maxAttempts = 2
+  let lastError: unknown = null
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const response = await ai.models.generateContent({
+        model: modelName,
+        contents: prompt,
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          systemInstruction:
+            'You are Pathwise Quantitative Analyst, an objective mathematical assistant explaining Monte Carlo portfolio projections, tail risk, dispersion, and fee/inflation mechanics. Keep explanations clear, concise (under 280 words), strictly grounded in the provided JSON numbers, and explicitly remind the user that outputs are hypothetical simulations and not financial advice.',
+        },
+      })
+
+      const candidate = response.candidates?.[0]
+      const extracted = extractCommentaryText(response as Awaited<ReturnType<GenerateContentFn>>)
+
+      console.info('[ai/analyze] Gemini response received', {
+        requestId,
+        attempt,
+        durationMs: Date.now() - startedAt,
+        candidateCount: response.candidates?.length ?? 0,
+        finishReason: candidate?.finishReason ?? null,
+        blockReason: response.promptFeedback?.blockReason ?? null,
+        usageMetadata: response.usageMetadata ?? null,
+        textSource: extracted.source,
+        textLength: extracted.text.length,
+      })
+
+      if (!extracted.text) {
+        console.error('[ai/analyze] Gemini returned empty commentary text', {
+          requestId,
+          finishReason: candidate?.finishReason ?? null,
+          promptFeedback: response.promptFeedback ?? null,
+          partTypes: candidate?.content?.parts?.map(p => ({
+            hasText: typeof p.text === 'string',
+            textLen: typeof p.text === 'string' ? p.text.length : 0,
+            thought: Boolean(p.thought),
+          })) ?? [],
+        })
+        return NextResponse.json(
+          {
+            error: response.promptFeedback?.blockReason
+              ? `AI commentary was blocked by safety filters (${response.promptFeedback.blockReason}).`
+              : 'Gemini returned an empty commentary response. Please retry.',
+          },
+          { status: 502, headers: { 'Cache-Control': 'no-store' } },
+        )
+      }
+
+      return NextResponse.json(
+        {
+          analysis: extracted.text,
+          model: modelName,
+        },
+        { headers: { 'Cache-Control': 'no-store' } },
+      )
+    } catch (err) {
+      lastError = err
+      const details = getUpstreamErrorDetails(err)
+      console.error('[ai/analyze] Gemini API error', {
+        requestId,
+        attempt,
+        maxAttempts,
+        status: details.status,
+        code: details.code,
+        retryable: details.retryable,
+        message: err instanceof Error ? err.message : String(err),
+      })
+
+      if (details.retryable && attempt < maxAttempts) {
+        await new Promise(resolve => setTimeout(resolve, 400 * attempt))
+        continue
+      }
+
+      return NextResponse.json(
+        { error: details.message },
+        { status: details.status, headers: { 'Cache-Control': 'no-store' } },
+      )
+    }
   }
+
+  const fallbackDetails = getUpstreamErrorDetails(lastError)
+  return NextResponse.json(
+    { error: fallbackDetails.message },
+    { status: fallbackDetails.status, headers: { 'Cache-Control': 'no-store' } },
+  )
 }
