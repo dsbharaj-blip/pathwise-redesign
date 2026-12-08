@@ -141,11 +141,20 @@ export function AiAnalystPanel({
         scenarios: scenarioDigests,
       }
 
-      const response = await fetch('/api/ai/analyze', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      })
+      const controller = new AbortController()
+      const timeoutId = window.setTimeout(() => controller.abort(), 45_000)
+
+      let response: Response
+      try {
+        response = await fetch('/api/ai/analyze', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+          signal: controller.signal,
+        })
+      } finally {
+        window.clearTimeout(timeoutId)
+      }
 
       const data = await response.json().catch(() => ({}))
       if (!response.ok) {
@@ -161,8 +170,12 @@ export function AiAnalystPanel({
 
       setAnalysis(commentary)
       setModelName(typeof data?.model === 'string' ? data.model : null)
-    } catch {
-      setError('Network error while contacting quantitative analysis service.')
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        setError('AI commentary request timed out after 45 seconds. Please try again.')
+      } else {
+        setError('Network error while contacting quantitative analysis service.')
+      }
     } finally {
       setLoading(false)
     }

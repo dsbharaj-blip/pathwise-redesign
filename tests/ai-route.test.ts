@@ -120,7 +120,7 @@ describe('/api/ai/analyze route security, schema & Gemini integration', () => {
     expect(body.analysis).toContain('Median terminal wealth reaches $680,000')
     expect(mockCtorArgs[0]).toMatchObject({
       apiKey: 'test-gemini-key',
-      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+      httpOptions: { timeout: 25_000, headers: { 'User-Agent': 'aistudio-build' } },
     })
     expect(mockGenerateContent).toHaveBeenCalledTimes(1)
     expect(mockGenerateContent.mock.calls[0][0].contents).toContain('"terminalP50":680000')
@@ -186,5 +186,22 @@ describe('/api/ai/analyze route security, schema & Gemini integration', () => {
     expect(res.status).toBe(403)
     const body = await res.json()
     expect(body.error).toContain('GEMINI_API_KEY')
+  })
+
+  it('returns HTTP 504 on upstream timeout instead of hanging indefinitely', async () => {
+    process.env.GEMINI_API_KEY = 'test-gemini-key'
+    mockGenerateContent
+      .mockRejectedValueOnce(new DOMException('The operation timed out.', 'TimeoutError'))
+      .mockRejectedValueOnce(new DOMException('The operation timed out.', 'TimeoutError'))
+
+    const req = new Request('http://localhost:3000/api/ai/analyze', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-forwarded-for': '10.0.0.8' },
+      body: JSON.stringify(validPayload),
+    })
+    const res = await POST(req)
+    expect(res.status).toBe(504)
+    const body = await res.json()
+    expect(body.error).toContain('timed out')
   })
 })

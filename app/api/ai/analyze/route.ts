@@ -3,7 +3,12 @@ import { GoogleGenAI, ThinkingLevel } from '@google/genai'
 import { z } from 'zod'
 import { parseSafeJson } from '../../../../lib/security'
 
+export const dynamic = 'force-dynamic'
+export const maxDuration = 60
+
 const MAX_BODY_BYTES = 64 * 1024 // 64 KB cap
+const ATTEMPT_TIMEOUT_MS = 25_000 // 25s per Gemini attempt (well under proxy 120s timeout)
+const RETRY_ELAPSED_BUDGET_MS = 12_000
 
 const scenarioDigestSchema = z.object({
   name: z.string().trim().min(1).max(40),
@@ -151,8 +156,21 @@ function getUpstreamErrorDetails(err: unknown): {
     }
   }
   if (
+    numericStatus === 408 ||
+    numericStatus === 504 ||
+    (err instanceof Error && (err.name === 'AbortError' || err.name === 'TimeoutError')) ||
+    /timeout|timed out|aborted|etimedout/.test(lower)
+  ) {
+    return {
+      status: 504,
+      code: 'UPSTREAM_TIMEOUT',
+      message: 'Gemini analysis request timed out. Please try again.',
+      retryable: true,
+    }
+  }
+  if (
     (numericStatus !== undefined && numericStatus >= 500) ||
-    /timeout|econnreset|enotfound|fetch failed|unavailable/.test(lower)
+    /econnreset|enotfound|fetch failed|unavailable/.test(lower)
   ) {
     return {
       status: 502,
@@ -170,12 +188,24 @@ function getUpstreamErrorDetails(err: unknown): {
   }
 }
 
+function logInfo(event: string, meta: Record<string, unknown>) {
+  console.info(`${event} ${JSON.stringify(meta)}`)
+}
+
+function logWarn(event: string, meta: Record<string, unknown>) {
+  console.warn(`${event} ${JSON.stringify(meta)}`)
+}
+
+function logError(event: string, meta: Record<string, unknown>) {
+  console.error(`${event} ${JSON.stringify(meta)}`)
+}
+
 export async function POST(req: Request) {
   const requestId = crypto.randomUUID().slice(0, 8)
   const startedAt = Date.now()
   const clientIp = req.headers.get('x-forwarded-for')?.split(',')[0]?.trim() || 'local'
 
-  console.info('[ai/analyze] Request received', {
+  logInfo('[ai/analyze] Request received', {
     requestId,
     clientIp,
     contentType: req.headers.get('content-type') ?? null,
@@ -183,7 +213,7 @@ export async function POST(req: Request) {
   })
 
   if (isRateLimited(clientIp)) {
-    console.warn('[ai/analyze] Rate limit exceeded', { requestId, clientIp })
+    logWarn('[ai/analyze] Rate limit exceeded', { requestId, clientIp })
     return NextResponse.json(
       { error: 'Rate limit exceeded. Please wait before requesting another AI analysis.' },
       { status: 429, headers: { 'Cache-Control': 'no-store' } },
@@ -192,7 +222,7 @@ export async function POST(req: Request) {
 
   const contentLength = Number(req.headers.get('content-length') ?? '0')
   if (Number.isFinite(contentLength) && contentLength > MAX_BODY_BYTES) {
-    console.warn('[ai/analyze] Content-Length exceeds cap', { requestId, contentLength, MAX_BODY_BYTES })
+    logWarn('[ai/analyze] Content-Length exceeds cap', { requestId, contentLength, MAX_BODY_BYTES })
     return NextResponse.json(
       { error: 'Payload exceeds 64 KB limit.' },
       { status: 413, headers: { 'Cache-Control': 'no-store' } },
@@ -204,13 +234,13 @@ export async function POST(req: Request) {
   try {
     rawText = await req.text()
     const byteLength = Buffer.byteLength(rawText, 'utf8')
-    console.info('[ai/analyze] Raw body read', {
+    logInfo('[ai/analyze] Raw body read', {
       requestId,
       byteLength,
       charLength: rawText.length,
     })
     if (byteLength > MAX_BODY_BYTES) {
-      console.warn('[ai/analyze] UTF-8 payload byteLength exceeds cap', { requestId, byteLength, MAX_BODY_BYTES })
+      logWarn('[ai/analyze] UTF-8 payload byteLength exceeds cap', { requestId, byteLength, MAX_BODY_BYTES })
       return NextResponse.json(
         { error: 'Payload exceeds 64 KB limit.' },
         { status: 413, headers: { 'Cache-Control': 'no-store' } },
@@ -218,7 +248,7 @@ export async function POST(req: Request) {
     }
     rawBody = parseSafeJson(rawText, MAX_BODY_BYTES)
   } catch (err) {
-    console.error('[ai/analyze] JSON parse/sanitization failure', {
+    logError('[ai/analyze] JSON parse/sanitization failure', {
       requestId,
       error: err instanceof Error ? err.message : String(err),
       preview: rawText.slice(0, 200),
@@ -231,7 +261,7 @@ export async function POST(req: Request) {
 
   const parsed = analyzeRequestSchema.safeParse(rawBody)
   if (!parsed.success) {
-    console.warn('[ai/analyze] Schema validation failed', {
+    logWarn('[ai/analyze] Schema validation failed', {
       requestId,
       issues: parsed.error.issues.map(issue => ({
         path: issue.path.join('.'),
@@ -246,7 +276,7 @@ export async function POST(req: Request) {
   }
 
   const data = parsed.data
-  console.info('[ai/analyze] Payload validated', {
+  logInfo('[ai/analyze] Payload validated', {
     requestId,
     currency: data.currency,
     inflationAdjusted: data.inflationAdjusted,
@@ -258,7 +288,7 @@ export async function POST(req: Request) {
 
   const apiKey = process.env.GEMINI_API_KEY?.trim()
   if (!apiKey) {
-    console.error('[ai/analyze] Missing GEMINI_API_KEY in server environment', { requestId })
+    logError('[ai/analyze] Missing GEMINI_API_KEY in server environment', { requestId })
     return NextResponse.json(
       { error: 'AI Portfolio Analyst requires GEMINI_API_KEY configured on the server.' },
       { status: 503, headers: { 'Cache-Control': 'no-store' } },
@@ -268,6 +298,7 @@ export async function POST(req: Request) {
   const ai = new GoogleGenAI({
     apiKey,
     httpOptions: {
+      timeout: ATTEMPT_TIMEOUT_MS,
       headers: {
         'User-Agent': 'aistudio-build',
       },
@@ -284,9 +315,10 @@ export async function POST(req: Request) {
   ].join('\n\n')
 
   const modelName = 'gemini-4-hydrogen'
-  console.info('[ai/analyze] Calling Gemini API', {
+  logInfo('[ai/analyze] Calling Gemini API', {
     requestId,
     model: modelName,
+    timeoutMs: ATTEMPT_TIMEOUT_MS,
     promptChars: prompt.length,
     serializedPayloadBytes: Buffer.byteLength(serializedPayload, 'utf8'),
   })
@@ -295,21 +327,29 @@ export async function POST(req: Request) {
   let lastError: unknown = null
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const attemptSignal =
+      typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+        ? req.signal && typeof AbortSignal.any === 'function'
+          ? AbortSignal.any([req.signal, AbortSignal.timeout(ATTEMPT_TIMEOUT_MS)])
+          : AbortSignal.timeout(ATTEMPT_TIMEOUT_MS)
+        : req.signal
+
     try {
       const response = await ai.models.generateContent({
         model: modelName,
         contents: prompt,
         config: {
+          abortSignal: attemptSignal,
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
           systemInstruction:
-            'You are Pathwise Quantitative Analyst, an objective mathematical assistant explaining Monte Carlo portfolio projections, tail risk, dispersion, and fee/inflation mechanics. Keep explanations clear, concise (under 280 words), strictly grounded in the provided JSON numbers, and explicitly remind the user that outputs are hypothetical simulations and not financial advice.',
+            'You are Pathwise Quantitative Analyst, an objective mathematical assistant explaining Monte Carlo portfolio projections, tail risk, dispersion, and fee/inflation mechanics. Keep explanations clear, concise (under 240 words), strictly grounded in the provided JSON numbers, and explicitly remind the user that outputs are hypothetical simulations and not financial advice.',
         },
       })
 
       const candidate = response.candidates?.[0]
       const extracted = extractCommentaryText(response as Awaited<ReturnType<GenerateContentFn>>)
 
-      console.info('[ai/analyze] Gemini response received', {
+      logInfo('[ai/analyze] Gemini response received', {
         requestId,
         attempt,
         durationMs: Date.now() - startedAt,
@@ -322,7 +362,7 @@ export async function POST(req: Request) {
       })
 
       if (!extracted.text) {
-        console.error('[ai/analyze] Gemini returned empty commentary text', {
+        logError('[ai/analyze] Gemini returned empty commentary text', {
           requestId,
           finishReason: candidate?.finishReason ?? null,
           promptFeedback: response.promptFeedback ?? null,
@@ -351,18 +391,27 @@ export async function POST(req: Request) {
       )
     } catch (err) {
       lastError = err
+      const elapsedMs = Date.now() - startedAt
       const details = getUpstreamErrorDetails(err)
-      console.error('[ai/analyze] Gemini API error', {
+      logError('[ai/analyze] Gemini API error', {
         requestId,
         attempt,
         maxAttempts,
+        elapsedMs,
         status: details.status,
         code: details.code,
         retryable: details.retryable,
         message: err instanceof Error ? err.message : String(err),
       })
 
-      if (details.retryable && attempt < maxAttempts) {
+      if (req.signal?.aborted) {
+        return NextResponse.json(
+          { error: 'AI commentary request was cancelled.' },
+          { status: 499, headers: { 'Cache-Control': 'no-store' } },
+        )
+      }
+
+      if (details.retryable && attempt < maxAttempts && elapsedMs < RETRY_ELAPSED_BUDGET_MS) {
         await new Promise(resolve => setTimeout(resolve, 400 * attempt))
         continue
       }
